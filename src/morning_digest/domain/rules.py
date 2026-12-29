@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+
+from morning_digest.domain.models import (
+    AnalysisReport,
+    DailyMetric,
+    Severity,
+    Signal,
+    SkuSummary,
+    Thresholds,
+)
+
+
+def _fmt_int(value: float) -> str:
+    return f"{round(value):,}".replace(",", " ")
+
+
+def summarize_sku(sku_rows: Sequence[DailyMetric]) -> SkuSummary:
+    if not sku_rows:
+        raise ValueError("Cannot summarize an empty SKU sequence.")
+
+    ordered = sorted(sku_rows, key=lambda r: r.date)
+    days_count = len(ordered)
+    total_orders = sum(r.orders for r in ordered)
+    avg_daily_orders = round(total_orders / days_count, 2)
+    total_revenue = round(sum(r.revenue_rub for r in ordered), 2)
+    total_ad_spend = round(sum(r.ad_spend_rub for r in ordered), 2)
+    drr_pct = round((total_ad_spend / total_revenue) * 100, 1) if total_revenue > 0 else None
+
+    latest = ordered[-1]
+    stock_days_left = (
+        round(latest.stock_units / avg_daily_orders, 1) if avg_daily_orders > 0 else None
+    )
+
+    prev_orders = ordered[-2].orders if days_count >= 2 else None
+    orders_drop_pct: float | None = None
+    if prev_orders is not None and prev_orders >= 5:
+        drop = ((prev_orders - latest.orders) / prev_orders) * 100
+        if drop > 0:
+            orders_drop_pct = round(drop, 1)
+
+    return SkuSummary(
+        sku=latest.sku,
+        name=latest.name,
+        category=latest.category,
+        days_count=days_count,
+        total_orders=total_orders,
+        avg_daily_orders=avg_daily_orders,
+        total_revenue_rub=total_revenue,
+        total_ad_spend_rub=total_ad_spend,
+        drr_pct=drr_pct,
+        latest_stock_units=latest.stock_units,
+        stock_days_left=stock_days_left,
+        latest_day_orders=latest.orders,
+        prev_day_orders=prev_orders,
+        orders_drop_pct=orders_drop_pct,
+    )
+
+
+def evaluate_sku_signal(summary: SkuSummary, thresholds: Thresholds) -> Signal | None:
+    is_zero_sales_burn = summary.total_orders == 0 and summary.total_ad_spend_rub > 0
+    is_high_drr = summary.drr_pct is not None and summary.drr_pct > thresholds.drr_pct
+    is_low_stock = (
+        summary.stock_days_left is not None and summary.stock_days_left < thresholds.low_stock_days
+    )
+    is_critical_stock = (
+        summary.stock_days_left is not None
+        and summary.stock_days_left < thresholds.critical_stock_days
+    )
+    is_sales_drop = (
+        summary.orders_drop_pct is not None
+        and summary.orders_drop_pct >= thresholds.sales_drop_pct
+        and not is_low_stock
+    )
+
+    if is_high_drr and is_low_stock:
+        return Signal(
+            sku=summary.sku,
+            name=summary.name,
+            category=summary.category,
+            severity="critical",
+            signal_type="double_alert",
+            headline="Двойной риск: высокий ДРР и заканчивается остаток",
+            metrics_note=(
+                f"ДРР {summary.drr_pct:.1f}% (расход {_fmt_int(summary.total_ad_spend_rub)} ₽), "
+                f"остаток {summary.latest_stock_units} шт (~{summary.stock_days_left:.1f} дн.)"
+            ),
+            action=(
+                "Срочно поставить рекламу на паузу (экономия бюджета) и запланировать поставку."
+            ),
+            priority_score=100,
+        )
+
+    if is_zero_sales_burn:
+        return Signal(
+            sku=summary.sku,
+            name=summary.name,
+            category=summary.category,
+            severity="critical",
+            signal_type="ad_burn_zero_sales",
+            headline="Слив рекламы при нулевых продажах",
+            metrics_note=(
+                f"Расход {_fmt_int(summary.total_ad_spend_rub)} ₽ за {summary.days_count} дн., "
+                "заказов 0"
+            ),
+            action=(
+                "Остановить кампанию и проверить карточку: цену, фото, наличие и свежие отзывы."
+            ),
+            priority_score=95,
+        )
+
+    if is_low_stock:
+        severity: Severity = "critical" if is_critical_stock else "high"
+        return Signal(
+            sku=summary.sku,
+            name=summary.name,
+            category=summary.category,
+            severity=severity,
+            signal_type="stockout_risk",
+            headline="Критичный остаток" if is_critical_stock else "Заканчивается остаток",
+            metrics_note=(
+                f"Остаток {summary.latest_stock_units} шт "
+                f"(~{summary.stock_days_left:.1f} дн. при {summary.avg_daily_orders:.1f} шт/день)"
+            ),
+            action=(
+                "Оформить срочную отгрузку сегодня и временно снизить рекламу, чтобы не уйти в out-of-stock."
+                if is_critical_stock
+                else "Подготовить поставку на склад на ближайший слот и контролировать темп продаж."
+            ),
+            priority_score=90 if is_critical_stock else 75,
+        )
+
+    if is_high_drr:
+        severity = "high" if (summary.drr_pct or 0.0) >= thresholds.drr_pct + 8.0 else "medium"
+        return Signal(
+            sku=summary.sku,
+            name=summary.name,
+            category=summary.category,
+            severity=severity,
+            signal_type="high_drr",
+            headline="Пережог рекламного бюджета (ДРР выше порога)",
+            metrics_note=(
+                f"ДРР {summary.drr_pct:.1f}% "
+                f"(реклама {_fmt_int(summary.total_ad_spend_rub)} ₽ "
+                f"при выручке {_fmt_int(summary.total_revenue_rub)} ₽)"
+            ),
+            action="Снизить ставки, почистить нерелевантные запросы и проверить конверсию в корзину.",
+            priority_score=80 if severity == "high" else 65,
+        )
+
+    if is_sales_drop:
+        return Signal(
+            sku=summary.sku,
+            name=summary.name,
+            category=summary.category,
+            severity="medium",
+            signal_type="sales_drop",
+            headline="Резкое падение заказов день-к-дню",
+            metrics_note=(
+                f"Заказы упали с {summary.prev_day_orders} до {summary.latest_day_orders} шт "
+                f"(−{summary.orders_drop_pct:.1f}%), остаток {summary.latest_stock_units} шт"
+            ),
+            action="Проверить цену конкурентов, скидку площадки (индекс цен), позицию в выдаче и свежие отзывы.",
+            priority_score=60,
+        )
+
+    return None
+
+
+def analyze_store(
+    rows: Sequence[DailyMetric],
+    thresholds: Thresholds,
+    skipped_rows: int = 0,
+) -> AnalysisReport:
+    if not rows:
+        raise ValueError("Cannot analyze an empty dataset.")
+
+    by_sku: dict[str, list[DailyMetric]] = defaultdict(list)
+    dates: set[str] = set()
+    for row in rows:
+        by_sku[row.sku].append(row)
+        dates.add(row.date)
+
+    summaries = [summarize_sku(group) for group in by_sku.values()]
+    signals = [
+        sig
+        for summary in summaries
+        if (sig := evaluate_sku_signal(summary, thresholds)) is not None
+    ]
+    signals.sort(key=lambda sig: (-sig.priority_score, sig.sku))
+
+    total_revenue = round(sum(s.total_revenue_rub for s in summaries), 2)
+    total_ad_spend = round(sum(s.total_ad_spend_rub for s in summaries), 2)
+    store_drr_pct = round((total_ad_spend / total_revenue) * 100, 1) if total_revenue > 0 else 0.0
+
+    flagged_skus = {sig.sku for sig in signals}
+    sorted_dates = sorted(dates)
+    return AnalysisReport(
+        period_start=sorted_dates[0],
+        period_end=sorted_dates[-1],
+        total_skus=len(summaries),
+        healthy_skus=len(summaries) - len(flagged_skus),
+        total_revenue_rub=total_revenue,
+        total_ad_spend_rub=total_ad_spend,
+        store_drr_pct=store_drr_pct,
+        signals=tuple(signals),
+        skipped_rows=skipped_rows,
+    )
