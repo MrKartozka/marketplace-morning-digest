@@ -13,7 +13,7 @@ from morning_digest.config import Settings
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="morning-digest",
-        description="Утренняя сводка по магазину на маркетплейсе (CSV -> анализ -> SQLite -> Telegram).",
+        description="Утренняя сводка по магазину на маркетплейсе (CSV -> анализ -> Telegram -> SQLite).",
     )
     parser.add_argument(
         "--csv",

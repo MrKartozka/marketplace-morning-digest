@@ -1,13 +1,12 @@
 from __future__ import annotations
 
+from morning_digest.domain.amounts import format_rub
 from morning_digest.domain.models import AnalysisReport, Severity
+
+__all__ = ["DIGEST_LIMIT", "SEVERITY_BADGE", "build_deterministic_digest", "format_rub"]
 
 DIGEST_LIMIT = 1800
 SEVERITY_BADGE: dict[Severity, str] = {"critical": "🔴", "high": "🟠", "medium": "🟡"}
-
-
-def format_rub(amount: float) -> str:
-    return f"{round(amount):,} ₽".replace(",", " ")
 
 
 def build_deterministic_digest(report: AnalysisReport) -> str:
