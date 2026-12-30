@@ -31,6 +31,31 @@ def test_sample_csv_detects_all_seven_scenarios_in_priority_order() -> None:
     assert by_sku["SKU-104"].signal_type == "high_drr"
     assert by_sku["SKU-107"].signal_type == "sales_drop"
     assert report.signals[0].sku == "SKU-105"
+    assert report.total_revenue_rub == 711700
+    assert report.total_ad_spend_rub == 98783
+    assert report.store_drr_pct == 13.9
+    assert "добавлений в корзину 28" in by_sku["SKU-106"].metrics_note
+    assert "4 800 ₽" in by_sku["SKU-106"].metrics_note
+
+
+def test_invalid_dates_and_nonfinite_values_are_skipped(tmp_path: Path) -> None:
+    header, row = SAMPLE_CSV.read_text(encoding="utf-8").splitlines()[:2]
+    path = tmp_path / "input.csv"
+    path.write_text(
+        "\n".join(
+            [
+                header,
+                row.replace("2026-12-25", "2026-02-31"),
+                row.replace("32300", "nan"),
+                row.replace("2580", "inf"),
+                row,
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rows, skipped = CsvMetricsSource(path).load()
+    assert skipped == 3
+    assert len(rows) == 1
 
 
 def test_csv_source_skips_corrupted_and_duplicate_rows(tmp_path: Path) -> None:

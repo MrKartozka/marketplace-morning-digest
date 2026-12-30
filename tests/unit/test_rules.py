@@ -68,3 +68,17 @@ def test_rules_reject_empty_inputs() -> None:
         summarize_sku([])
     with pytest.raises(ValueError, match="empty dataset"):
         analyze_store([], Thresholds())
+
+
+def test_thresholds_must_be_finite() -> None:
+    with pytest.raises(ValueError, match="finite"):
+        Thresholds(drr_pct=float("nan"))
+
+
+def test_rules_at_thresholds() -> None:
+    limit = Thresholds()
+    assert not analyze_store([_row(stock=70, ad_spend=3000)], limit).signals
+    assert analyze_store([_row(stock=30)], limit).signals[0].severity == "high"
+    assert analyze_store([_row(stock=29)], limit).signals[0].severity == "critical"
+    rows = [_row(date="2026-12-26", orders=5), _row(orders=3)]
+    assert analyze_store(rows, limit).signals[0].signal_type == "sales_drop"

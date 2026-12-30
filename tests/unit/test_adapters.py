@@ -10,9 +10,7 @@ import pytest
 
 from morning_digest.adapters._http import _build_connection, _resolve_proxy_url, post_json
 from morning_digest.adapters.llm_client import (
-    DEFAULT_SYSTEM_PROMPT,
     OpenAICompatibleSummaryGenerator,
-    _load_system_prompt,
 )
 from morning_digest.adapters.telegram import TelegramNotifier
 from morning_digest.domain.models import AnalysisReport
@@ -77,14 +75,12 @@ def test_post_json_roundtrip_and_http_error() -> None:
 
 
 def test_llm_client_loads_prompt_and_parses_chat_completion() -> None:
-    loaded = _load_system_prompt(PROMPT_FILE)
-    assert "<constraints>" in loaded
-    assert "<output_format>" in loaded
-    assert _load_system_prompt(None) == DEFAULT_SYSTEM_PROMPT
+    loaded = PROMPT_FILE.read_text(encoding="utf-8")
+    assert "## System Prompt" in loaded
+    assert "## User Prompt" in loaded
+    assert "{signals}" in loaded
 
-    server, base_url = _start_stub_server(
-        {"choices": [{"message": {"content": "Короткая сводка."}}]}
-    )
+    server, base_url = _start_stub_server({"choices": [{"message": {"content": "{}"}}]})
     try:
         client = OpenAICompatibleSummaryGenerator(
             api_key="test-key",
@@ -92,10 +88,18 @@ def test_llm_client_loads_prompt_and_parses_chat_completion() -> None:
             model="gpt-4o-mini",
             prompt_path=PROMPT_FILE,
         )
-        assert client.generate(_dummy_report()) == "Короткая сводка."
+        assert client.generate(_dummy_report()) == "{}"
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_model_requires_encrypted_remote_connection() -> None:
+    client = OpenAICompatibleSummaryGenerator(
+        "test-key", "http://example.org/v1", "test", PROMPT_FILE
+    )
+    with pytest.raises(ValueError, match="HTTPS"):
+        client.generate(_dummy_report())
 
 
 def test_telegram_notifier_handles_missing_creds_and_responses(

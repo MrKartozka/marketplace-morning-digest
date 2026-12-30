@@ -38,7 +38,10 @@ def _build_connection(
     if parsed.query:
         path = f"{path}?{parsed.query}"
 
-    resolved_proxy = _resolve_proxy_url(parsed.scheme, proxy_url)
+    local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    resolved_proxy = (
+        None if local and not proxy_url else _resolve_proxy_url(parsed.scheme, proxy_url)
+    )
     if not resolved_proxy:
         conn: http.client.HTTPConnection = (
             http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout_sec)

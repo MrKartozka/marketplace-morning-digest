@@ -1,45 +1,32 @@
 from __future__ import annotations
 
-import re
+import json
+from dataclasses import replace
 
 from morning_digest.domain.models import AnalysisReport
 
-TELEGRAM_SAFE_CHAR_LIMIT = 3800
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate_sku")
+    return result
 
 
-def _extract_sku_tokens(text: str) -> set[str]:
-    return set(re.findall(r"\bSKU-\d+\b", text))
+def apply_choices(text: str, report: AnalysisReport) -> AnalysisReport:
+    """Only allow an action choice per known SKU. Never render generated text."""
+    if len(text) > 4096:
+        raise ValueError("response_too_long")
+    choices = json.loads(text, object_pairs_hook=_unique_pairs)
+    expected = {s.sku for s in report.signals}
+    if not isinstance(choices, dict) or set(choices) != expected:
+        raise ValueError("sku_mismatch")
 
-
-def _extract_pct_tokens(text: str) -> set[str]:
-    return {m.replace(",", ".") for m in re.findall(r"\b\d+(?:[.,]\d+)?(?=%)", text)}
-
-
-def verify_summary_facts(text: str, report: AnalysisReport) -> tuple[bool, list[str]]:
-    errors: list[str] = []
-    cleaned = text.strip()
-    if not cleaned:
-        return False, ["empty_summary"]
-    if len(cleaned) > TELEGRAM_SAFE_CHAR_LIMIT:
-        errors.append("exceeds_telegram_limit")
-
-    allowed_skus = {s.sku for s in report.signals}
-    mentioned_skus = _extract_sku_tokens(cleaned)
-    invented_skus = mentioned_skus - allowed_skus
-    if invented_skus:
-        errors.append(f"invented_skus:{','.join(sorted(invented_skus))}")
-
-    critical_skus = {s.sku for s in report.signals if s.severity == "critical"}
-    missing_critical = critical_skus - mentioned_skus
-    if missing_critical:
-        errors.append(f"missing_critical_skus:{','.join(sorted(missing_critical))}")
-
-    allowed_pcts = {f"{report.store_drr_pct:.1f}"}
-    for sig in report.signals:
-        allowed_pcts.update(_extract_pct_tokens(sig.metrics_note))
-    mentioned_pcts = _extract_pct_tokens(cleaned)
-    invented_pcts = mentioned_pcts - allowed_pcts
-    if invented_pcts:
-        errors.append(f"invented_percentages:{','.join(sorted(invented_pcts))}")
-
-    return len(errors) == 0, errors
+    selected = []
+    for signal in report.signals:
+        choice = choices[signal.sku]
+        if choice not in ("A", "B") or (choice == "B" and not signal.alternative):
+            raise ValueError("invalid_action")
+        action = signal.action if choice == "A" else signal.alternative
+        selected.append(replace(signal, action=action))
+    return replace(report, signals=tuple(selected))

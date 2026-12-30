@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import replace
+from datetime import date
 
 from morning_digest.domain.models import (
     AnalysisReport,
@@ -24,7 +26,7 @@ def summarize_sku(sku_rows: Sequence[DailyMetric]) -> SkuSummary:
     ordered = sorted(sku_rows, key=lambda r: r.date)
     days_count = len(ordered)
     total_orders = sum(r.orders for r in ordered)
-    avg_daily_orders = round(total_orders / days_count, 2)
+    avg_daily_orders = total_orders / days_count
     total_revenue = round(sum(r.revenue_rub for r in ordered), 2)
     total_ad_spend = round(sum(r.ad_spend_rub for r in ordered), 2)
     drr_pct = round((total_ad_spend / total_revenue) * 100, 1) if total_revenue > 0 else None
@@ -34,7 +36,11 @@ def summarize_sku(sku_rows: Sequence[DailyMetric]) -> SkuSummary:
         round(latest.stock_units / avg_daily_orders, 1) if avg_daily_orders > 0 else None
     )
 
-    prev_orders = ordered[-2].orders if days_count >= 2 else None
+    adjacent = (
+        days_count >= 2
+        and (date.fromisoformat(latest.date) - date.fromisoformat(ordered[-2].date)).days == 1
+    )
+    prev_orders = ordered[-2].orders if adjacent else None
     orders_drop_pct: float | None = None
     if prev_orders is not None and prev_orders >= 5:
         drop = ((prev_orders - latest.orders) / prev_orders) * 100
@@ -56,6 +62,49 @@ def summarize_sku(sku_rows: Sequence[DailyMetric]) -> SkuSummary:
         latest_day_orders=latest.orders,
         prev_day_orders=prev_orders,
         orders_drop_pct=orders_drop_pct,
+        total_cart_adds=sum(r.cart_adds for r in ordered),
+        funnel=" → ".join(f"{r.date}: {r.views}/{r.cart_adds}/{r.orders}" for r in ordered[-2:]),
+    )
+
+
+def _stock_signal(summary: SkuSummary, is_critical_stock: bool) -> Signal:
+    if summary.latest_stock_units == 0:
+        return Signal(
+            sku=summary.sku,
+            name=summary.name,
+            category=summary.category,
+            severity="critical",
+            signal_type="stockout_risk",
+            headline="Нет на складе",
+            metrics_note=f"Остаток 0 шт., расходы на рекламу за период {_fmt_int(summary.total_ad_spend_rub)} ₽",
+            action="Проверить активные кампании и срочно пополнить склад.",
+            alternative="Проверить остатки на других складах и остановить рекламу до поставки.",
+            priority_score=105,
+        )
+
+    severity: Severity = "critical" if is_critical_stock else "high"
+    return Signal(
+        sku=summary.sku,
+        name=summary.name,
+        category=summary.category,
+        severity=severity,
+        signal_type="stockout_risk",
+        headline="Нужна поставка" if is_critical_stock else "Мало товара",
+        metrics_note=(
+            f"Остаток {summary.latest_stock_units} шт "
+            f"(~{summary.stock_days_left:.1f} дн. при {summary.avg_daily_orders:.1f} шт/день)"
+        ),
+        action=(
+            "Оформить срочную отгрузку сегодня."
+            if is_critical_stock
+            else "Забронировать ближайшую поставку."
+        ),
+        alternative=(
+            "Сегодня проверить возможность переброски с другого склада."
+            if is_critical_stock
+            else "Сверить дату следующей поставки с запасом."
+        ),
+        priority_score=90 if is_critical_stock else 75,
     )
 
 
@@ -75,6 +124,8 @@ def evaluate_sku_signal(summary: SkuSummary, thresholds: Thresholds) -> Signal |
         and not is_low_stock
     )
 
+    if summary.latest_stock_units == 0 or (is_low_stock and not is_high_drr):
+        return _stock_signal(summary, is_critical_stock)
     if is_high_drr and is_low_stock:
         return Signal(
             sku=summary.sku,
@@ -82,14 +133,13 @@ def evaluate_sku_signal(summary: SkuSummary, thresholds: Thresholds) -> Signal |
             category=summary.category,
             severity="critical",
             signal_type="double_alert",
-            headline="Двойной риск: высокий ДРР и заканчивается остаток",
+            headline="Дорогая реклама и мало товара",
             metrics_note=(
                 f"ДРР {summary.drr_pct:.1f}% (расход {_fmt_int(summary.total_ad_spend_rub)} ₽), "
                 f"остаток {summary.latest_stock_units} шт (~{summary.stock_days_left:.1f} дн.)"
             ),
-            action=(
-                "Срочно поставить рекламу на паузу (экономия бюджета) и запланировать поставку."
-            ),
+            action="Приостановить рекламу и согласовать поставку.",
+            alternative="Уточнить дату поставки и снизить ставки до пополнения.",
             priority_score=100,
         )
 
@@ -100,53 +150,38 @@ def evaluate_sku_signal(summary: SkuSummary, thresholds: Thresholds) -> Signal |
             category=summary.category,
             severity="critical",
             signal_type="ad_burn_zero_sales",
-            headline="Слив рекламы при нулевых продажах",
+            headline="Реклама без заказов",
             metrics_note=(
                 f"Расход {_fmt_int(summary.total_ad_spend_rub)} ₽ за {summary.days_count} дн., "
-                "заказов 0"
+                f"добавлений в корзину {summary.total_cart_adds}, заказов 0"
             ),
-            action=(
-                "Остановить кампанию и проверить карточку: цену, фото, наличие и свежие отзывы."
+            action="Приостановить кампанию и проверить поисковые запросы.",
+            alternative=(
+                "Приостановить рекламу и проверить цену и срок доставки."
+                if summary.total_cart_adds
+                else "Приостановить рекламу и проверить соответствие карточки запросам."
             ),
             priority_score=95,
         )
 
-    if is_low_stock:
-        severity: Severity = "critical" if is_critical_stock else "high"
-        return Signal(
-            sku=summary.sku,
-            name=summary.name,
-            category=summary.category,
-            severity=severity,
-            signal_type="stockout_risk",
-            headline="Критичный остаток" if is_critical_stock else "Заканчивается остаток",
-            metrics_note=(
-                f"Остаток {summary.latest_stock_units} шт "
-                f"(~{summary.stock_days_left:.1f} дн. при {summary.avg_daily_orders:.1f} шт/день)"
-            ),
-            action=(
-                "Оформить срочную отгрузку сегодня и временно снизить рекламу, чтобы не уйти в out-of-stock."
-                if is_critical_stock
-                else "Подготовить поставку на склад на ближайший слот и контролировать темп продаж."
-            ),
-            priority_score=90 if is_critical_stock else 75,
-        )
-
     if is_high_drr:
-        severity = "high" if (summary.drr_pct or 0.0) >= thresholds.drr_pct + 8.0 else "medium"
+        severity: Severity = (
+            "high" if (summary.drr_pct or 0.0) >= thresholds.drr_pct + 8.0 else "medium"
+        )
         return Signal(
             sku=summary.sku,
             name=summary.name,
             category=summary.category,
             severity=severity,
             signal_type="high_drr",
-            headline="Пережог рекламного бюджета (ДРР выше порога)",
+            headline="Высокая доля рекламы",
             metrics_note=(
                 f"ДРР {summary.drr_pct:.1f}% "
                 f"(реклама {_fmt_int(summary.total_ad_spend_rub)} ₽ "
                 f"при выручке {_fmt_int(summary.total_revenue_rub)} ₽)"
             ),
-            action="Снизить ставки, почистить нерелевантные запросы и проверить конверсию в корзину.",
+            action="Снизить ставки по дорогим запросам.",
+            alternative="Проверить конверсию в заказ и пересмотреть ставки.",
             priority_score=80 if severity == "high" else 65,
         )
 
@@ -157,12 +192,13 @@ def evaluate_sku_signal(summary: SkuSummary, thresholds: Thresholds) -> Signal |
             category=summary.category,
             severity="medium",
             signal_type="sales_drop",
-            headline="Резкое падение заказов день-к-дню",
+            headline="Падение заказов",
             metrics_note=(
                 f"Заказы упали с {summary.prev_day_orders} до {summary.latest_day_orders} шт "
                 f"(−{summary.orders_drop_pct:.1f}%), остаток {summary.latest_stock_units} шт"
             ),
-            action="Проверить цену конкурентов, скидку площадки (индекс цен), позицию в выдаче и свежие отзывы.",
+            action="Проверить позиции в поиске и показы рекламы.",
+            alternative="Сравнить цену и срок доставки с конкурентами.",
             priority_score=60,
         )
 
@@ -185,7 +221,7 @@ def analyze_store(
 
     summaries = [summarize_sku(group) for group in by_sku.values()]
     signals = [
-        sig
+        replace(sig, funnel=summary.funnel)
         for summary in summaries
         if (sig := evaluate_sku_signal(summary, thresholds)) is not None
     ]
@@ -193,7 +229,7 @@ def analyze_store(
 
     total_revenue = round(sum(s.total_revenue_rub for s in summaries), 2)
     total_ad_spend = round(sum(s.total_ad_spend_rub for s in summaries), 2)
-    store_drr_pct = round((total_ad_spend / total_revenue) * 100, 1) if total_revenue > 0 else 0.0
+    store_drr_pct = round((total_ad_spend / total_revenue) * 100, 1) if total_revenue > 0 else None
 
     flagged_skus = {sig.sku for sig in signals}
     sorted_dates = sorted(dates)

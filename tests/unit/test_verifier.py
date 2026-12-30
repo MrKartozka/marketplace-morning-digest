@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
+
 from morning_digest.application.formatter import build_deterministic_digest
-from morning_digest.application.verifier import verify_summary_facts
+from morning_digest.application.verifier import apply_choices
 from morning_digest.domain.models import AnalysisReport, Signal
 
 
@@ -30,36 +34,34 @@ def _sample_report() -> AnalysisReport:
     )
 
 
-def test_verifier_accepts_deterministic_digest() -> None:
+def test_verifier_accepts_action_for_exact_sku() -> None:
     report = _sample_report()
-    digest = build_deterministic_digest(report)
-    ok, errors = verify_summary_facts(digest, report)
-    assert ok, f"Unexpected errors: {errors}"
+    assert apply_choices('{"SKU-105":"A"}', report) == report
+    lamp = replace(report, signals=(replace(report.signals[0], sku="LAMP-01"),))
+    assert apply_choices('{"LAMP-01":"A"}', lamp) == lamp
 
 
-def test_verifier_rejects_hallucinated_sku_percentage_and_missing_critical() -> None:
-    report = _sample_report()
-    clean = build_deterministic_digest(report)
-
-    ok_sku, err_sku = verify_summary_facts(clean + "\n2. SKU-999 — Выдуманный", report)
-    assert not ok_sku
-    assert any("invented_skus:SKU-999" in e for e in err_sku)
-
-    ok_pct, err_pct = verify_summary_facts(clean.replace("22.5%", "99.9%"), report)
-    assert not ok_pct
-    assert any("invented_percentages:99.9" in e for e in err_pct)
-
-    ok_crit, err_crit = verify_summary_facts(clean.replace("SKU-105", "Товар"), report)
-    assert not ok_crit
-    assert any("missing_critical_skus:SKU-105" in e for e in err_crit)
-
-    ok_empty, err_empty = verify_summary_facts("   ", report)
-    assert not ok_empty
-    assert err_empty == ["empty_summary"]
-
-    ok_long, err_long = verify_summary_facts(clean + ("\nдетали" * 600), report)
-    assert not ok_long
-    assert "exceeds_telegram_limit" in err_long
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"SKU-105":"A","SKU-999":"A"}',
+        '{"SKU-105":"A","SKU-105":"B"}',
+        '{"SKU-105":"99.9%"}',
+        '{"SKU-105":"А"}',  # Cyrillic letter
+        '{"SKU-105": ["A"]}',
+        '{"SKU-105":"B"}',  # No alternative defined in this fixture
+        "{}",
+        "[]",
+        "   ",
+        "x" * 4100,
+    ],
+)
+def test_verifier_rejects_hallucinated_sku_percentage_and_missing_critical(reply: str) -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"duplicate_sku|sku_mismatch|invalid_action|response_too_long|Expecting value",
+    ):
+        apply_choices(reply, _sample_report())
 
 
 def test_formatter_handles_all_healthy_and_truncates_huge_signal_lists() -> None:
@@ -100,6 +102,6 @@ def test_formatter_handles_all_healthy_and_truncates_huge_signal_lists() -> None
         skipped_rows=2,
     )
     rendered = build_deterministic_digest(huge_report)
-    assert len(rendered) <= 3800
+    assert len(rendered) <= 1800
     assert "…и ещё" in rendered
     assert "пропущено 2" in rendered

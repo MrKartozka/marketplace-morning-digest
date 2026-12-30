@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,25 @@ from morning_digest.cli import main
 from morning_digest.config import Settings
 
 SAMPLE_CSV = Path(__file__).resolve().parents[2] / "data" / "marketplace_metrics.csv"
+
+
+def test_offline_never_calls_model_or_telegram(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    custom = replace(
+        Settings.from_env(project_root=tmp_path), csv_path=SAMPLE_CSV, llm_api_key="test-key"
+    )
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: custom))
+    monkeypatch.setattr(
+        "morning_digest.adapters.llm_client.post_json",
+        lambda **_kwargs: pytest.fail("unexpected model request"),
+    )
+    monkeypatch.setattr(
+        "morning_digest.adapters.telegram.post_json",
+        lambda **_kwargs: pytest.fail("unexpected Telegram request"),
+    )
+    assert main(["--offline"]) == 0
+    assert "mode=deterministic | delivery=dry_run" in capsys.readouterr().out
 
 
 def test_cli_dry_run_succeeds_and_writes_sqlite(

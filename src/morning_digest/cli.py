@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from morning_digest.bootstrap import build_service
@@ -25,14 +26,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Сформировать сводку и сохранить прогон в SQLite без отправки в Telegram.",
     )
+    parser.add_argument(
+        "--offline", action="store_true", help="Без сетевых запросов к модели и Telegram."
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     settings = Settings.from_env()
+    if args.offline:
+        settings = replace(settings, llm_api_key="")
     service = build_service(settings, csv_override=args.csv)
-    result = service.run(dry_run=args.dry_run)
+    result = service.run(dry_run=args.dry_run or args.offline)
 
     if not result.delivered:
         print(f"[warn] Telegram delivery skipped/failed: {result.delivery_status}", file=sys.stderr)

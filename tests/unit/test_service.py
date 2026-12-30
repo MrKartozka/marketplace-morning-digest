@@ -88,12 +88,7 @@ def test_service_dry_run_skips_notifier_and_persists_deterministic_digest() -> N
 def test_service_uses_verified_llm_output_when_facts_match() -> None:
     store = FakeDigestStore()
     notifier = FakeNotifier()
-    valid_llm = (
-        "Утренняя сводка | ДРР 25.0%\n"
-        "1. 🔴 SKU-105 — Коврик\n"
-        "   Факт: ДРР 25.0%, остаток 30 шт (~3.0 дн.).\n"
-        "   Действие: Поставить рекламу на паузу и запланировать поставку."
-    )
+    valid_llm = '{"SKU-105":"B"}'
     service = MorningDigestService(
         source=FakeMetricsSource(_sample_rows()),
         store=store,
@@ -105,9 +100,12 @@ def test_service_uses_verified_llm_output_when_facts_match() -> None:
     result = service.run(dry_run=False)
 
     assert result.summary_mode == "llm_verified"
-    assert result.digest_text == valid_llm
+    assert "ДРР 25.0%" in result.digest_text
+    assert "30 шт" in result.digest_text
+    assert "Уточнить дату поставки" in result.digest_text
+    assert result.digest_text == notifier.sent_texts[0] == store.saved[0][3]
     assert result.delivered is True
-    assert notifier.sent_texts == [valid_llm]
+    assert notifier.sent_texts == [result.digest_text]
 
 
 def test_service_falls_back_when_llm_hallucinates() -> None:

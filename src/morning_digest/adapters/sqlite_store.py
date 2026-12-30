@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS digest_runs (
     total_skus INTEGER NOT NULL,
     signals_count INTEGER NOT NULL,
     store_revenue_rub REAL NOT NULL,
-    store_drr_pct REAL NOT NULL,
+    store_drr_pct REAL,
     summary_mode TEXT NOT NULL,
     delivery_status TEXT NOT NULL,
     digest_text TEXT NOT NULL
@@ -54,6 +54,12 @@ class SqliteDigestStore:
         self.init_schema()
         now = datetime.now(timezone.utc).isoformat()
         with closing(sqlite3.connect(self._db_path)) as conn, conn:
+            drr = report.store_drr_pct
+            if drr is None:
+                # Legacy databases stored zero when revenue was zero (NOT NULL).
+                columns = conn.execute("PRAGMA table_info(digest_runs)")
+                if any(col[1] == "store_drr_pct" and col[3] for col in columns):
+                    drr = 0.0
             cur = conn.execute(
                 """
                 INSERT INTO digest_runs (
@@ -68,7 +74,7 @@ class SqliteDigestStore:
                     report.total_skus,
                     len(report.signals),
                     report.total_revenue_rub,
-                    report.store_drr_pct,
+                    drr,
                     summary_mode,
                     delivery_status,
                     digest_text,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Literal
 
 Severity = Literal["critical", "high", "medium"]
@@ -21,6 +22,13 @@ class Thresholds:
     sales_drop_pct: float = 40.0
 
     def __post_init__(self) -> None:
+        if not all(
+            map(
+                isfinite,
+                (self.drr_pct, self.low_stock_days, self.critical_stock_days, self.sales_drop_pct),
+            )
+        ):
+            raise ValueError("Thresholds must be finite.")
         if self.drr_pct <= 0:
             raise ValueError("drr_pct must be positive.")
         if self.critical_stock_days <= 0 or self.low_stock_days <= 0:
@@ -61,6 +69,8 @@ class SkuSummary:
     latest_day_orders: int
     prev_day_orders: int | None
     orders_drop_pct: float | None
+    total_cart_adds: int
+    funnel: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +84,8 @@ class Signal:
     metrics_note: str
     action: str
     priority_score: int
+    alternative: str = ""
+    funnel: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +96,7 @@ class AnalysisReport:
     healthy_skus: int
     total_revenue_rub: float
     total_ad_spend_rub: float
-    store_drr_pct: float
+    store_drr_pct: float | None
     signals: tuple[Signal, ...] = field(default_factory=tuple)
     skipped_rows: int = 0
 
